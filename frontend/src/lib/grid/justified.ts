@@ -243,22 +243,157 @@ export function layoutJustified(
     rowAspect = cumulative;
   }
 
-  // The last row. It takes the PREVIOUS row's height when its own
-  // would exceed the ceiling — the widow case, where the final row
-  // is short and would otherwise collapse to a sliver.
-  const count = ratios.length - rowStart;
-  const totalAspect = rowAspect - spacingAspect * count;
-  const gaps = Math.max(0, count - 1);
-  const ownHeight =
-    totalAspect > 0 ? (rowWidth - spacing * gaps) / totalAspect : rowHeight;
-  const lastHeight =
-    ownHeight > maxRowHeight ? previousRowHeight(placements, rowHeight) : ownHeight;
-  writeRow(rowStart, ratios.length, lastHeight);
+  // The last row.
+  //
+  // Normally it takes its own height — the height at which its photos
+  // exactly fill the width.
+  //
+  // When that height would exceed the ceiling — the row's photos are
+  // too tall to share a row at the target height — the widow rule
+  // gives the row the PREVIOUS row's height instead. A row at that
+  // height holds only a fraction of the width, so the grid ends with
+  // a hole beside it: measured on the album centroid search, the last
+  // row came out 736px wide in a 1440px grid — half the width empty.
+  // It happens at EVERY page boundary, because the page size does not
+  // land on a row boundary.
+  //
+  // The fix: rebalance the LAST TWO rows together. Their photos are
+  // laid out as two rows that BOTH fill the width, split at the point
+  // whose two heights sit closest to the target. Nothing is cropped
+  // and nothing is stretched — every photo keeps its own shape — and
+  // the grid no longer ends with a hole.
+  //
+  // This is the ONE place Lustre's geometry differs from Immich's:
+  // Immich leaves the final row short, and that is the hole.
+  const lastCount = ratios.length - rowStart;
+  const ownHeight = heightFor(ratios, rowStart, lastCount, rowWidth, spacing);
 
-  // The layout's height is every row's height plus the gaps between
-  // them — no trailing gap after the last row.
+  if (ownHeight <= maxRowHeight) {
+    // The ordinary case: the row fills the width at a height inside
+    // the band. Immich's own output does the same.
+    writeRow(rowStart, ratios.length, ownHeight);
+    return { placements, rows, height: rowTop + ownHeight, width: maxWidth };
+  }
+
+  // The row would be too tall. Rebalance it with the row above it.
+  const prev = rows[rows.length - 1];
+  if (prev) {
+    const split = rebalanceSplit(
+      ratios,
+      prev.start,
+      prev.count,
+      lastCount,
+      rowWidth,
+      rowHeight,
+      minRowHeight,
+      maxRowHeight,
+      spacing
+    );
+    if (split) {
+      // Rewrite the previous row with the photos that stay, and the
+      // last row with the ones that moved plus its own.
+      rows.pop();
+      placements.length = prev.start;
+      rowTop = rows.length
+        ? rows[rows.length - 1].top + rows[rows.length - 1].height + spacing
+        : 0;
+      writeRow(prev.start, prev.start + split.keep, split.prevHeight);
+      rowTop += rows[rows.length - 1].height + spacing;
+      writeRow(prev.start + split.keep, ratios.length, split.lastHeight);
+      const height = rowTop - spacing + rows[rows.length - 1].height;
+      return { placements, rows, height, width: maxWidth };
+    }
+  }
+
+  // No split of the two rows works — the photos are too tall to share
+  // a row at the target height at all. The widow rule, as Immich
+  // does it: the last row takes the previous row's height and is left
+  // short.
+  const lastHeight = previousRowHeight(placements, rowHeight);
+  writeRow(rowStart, ratios.length, lastHeight);
   const height = rowTop + lastHeight;
   return { placements, rows, height, width: maxWidth };
+}
+
+/**
+ * The height a run of photos takes so that it exactly fills the width.
+ */
+function heightFor(
+  ratios: readonly number[],
+  start: number,
+  count: number,
+  rowWidth: number,
+  spacing: number
+): number {
+  let total = 0;
+  for (let i = start; i < start + count; i++) total += ratios[i];
+  if (total <= 0) return 0;
+  return (rowWidth - spacing * Math.max(0, count - 1)) / total;
+}
+
+/**
+ * The best way to split the previous row's photos between the
+ * previous row and the last one, so that BOTH fill the width and
+ * both heights sit inside the band.
+ *
+ * `moved` photos move from the previous row into the last one and
+ * the rest stay. The split whose two heights sit closest to the
+ * target wins. Returns null when no split works, which happens when
+ * the photos are too tall to share a row at the target height at all.
+ */
+function rebalanceSplit(
+  ratios: readonly number[],
+  prevStart: number,
+  prevCount: number,
+  lastCount: number,
+  rowWidth: number,
+  rowHeight: number,
+  minRowHeight: number,
+  maxRowHeight: number,
+  spacing: number
+): {
+  keep: number;
+  moved: number;
+  prevHeight: number;
+  lastHeight: number;
+} | null {
+  let best: {
+    keep: number;
+    moved: number;
+    prevHeight: number;
+    lastHeight: number;
+    score: number;
+  } | null = null;
+
+  for (let moved = 1; moved <= prevCount; moved++) {
+    const keep = prevCount - moved;
+    // The previous row must keep at least one photo, or the grid
+    // would lose a row and every row below it would move up.
+    if (keep < 1) break;
+    const prevHeight = heightFor(ratios, prevStart, keep, rowWidth, spacing);
+    const lastHeight = heightFor(
+      ratios,
+      prevStart + keep,
+      moved + lastCount,
+      rowWidth,
+      spacing
+    );
+    if (prevHeight < minRowHeight || prevHeight > maxRowHeight) continue;
+    if (lastHeight < minRowHeight || lastHeight > maxRowHeight) continue;
+    const score =
+      Math.abs(prevHeight - rowHeight) + Math.abs(lastHeight - rowHeight);
+    if (!best || score < best.score) {
+      best = { keep, moved, prevHeight, lastHeight, score };
+    }
+  }
+
+  if (!best) return null;
+  return {
+    keep: best.keep,
+    moved: best.moved,
+    prevHeight: best.prevHeight,
+    lastHeight: best.lastHeight
+  };
 }
 
 /** The height of the last closed row, for the widow row to match. */
