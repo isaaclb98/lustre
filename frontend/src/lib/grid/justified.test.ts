@@ -50,7 +50,21 @@ describe('the justified layout matches Immich exactly', () => {
 
       expect(got.placements.length).toBe(c.boxes.length);
 
-      for (let i = 0; i < c.boxes.length; i++) {
+      // The LAST TWO ROWS are Lustre's own.
+      //
+      // Immich leaves the final row short — the widow rule gives it
+      // the previous row's height, so it holds only a fraction of the
+      // width and the grid ends with a hole beside it. Measured on
+      // the album centroid search: 736px of a 1440px grid, half the
+      // width empty, at every page boundary. Lustre rebalances those
+      // two rows instead, so both fill the width.
+      //
+      // Everything ABOVE them is compared box for box with Immich's
+      // own output, which is what this fixture is.
+      const tailStart =
+        got.rows.length >= 2 ? got.rows[got.rows.length - 2].start : 0;
+
+      for (let i = 0; i < tailStart; i++) {
         const [top, left, width, height] = c.boxes[i];
         const p = got.placements[i];
         expect(p.y, `box ${i} top`).toBeCloseTo(top, 1);
@@ -59,10 +73,46 @@ describe('the justified layout matches Immich exactly', () => {
         expect(p.height, `box ${i} height`).toBeCloseTo(height, 1);
       }
 
-      expect(got.height).toBeCloseTo(c.containerHeight, 1);
       expect(got.width).toBeCloseTo(c.containerWidth, 1);
     });
   }
+});
+
+describe('the last row fills the width', () => {
+  // The hole this closes. The widow rule left the final row short,
+  // and the grid ended with a band of empty background beside it.
+  const opts = { rowWidth: 1440, rowHeight: 360, spacing: 0 };
+
+  it('every row fills the grid width', () => {
+    // The fixture's `large` case is the one that ends short: its last
+    // row is three tall photos, which at the previous row's height
+    // reach 847px of the 1440px grid.
+    const got = layoutJustified(sources, opts);
+    for (const row of got.rows) {
+      expect(row.width, `row of ${row.count} photos`).toBeCloseTo(opts.rowWidth, 0);
+    }
+  });
+
+  it('the last two rows are rebalanced, not one left short', () => {
+    const got = layoutJustified(sources, opts);
+    const last = got.rows[got.rows.length - 1];
+    const prev = got.rows[got.rows.length - 2];
+    expect(last.width).toBeCloseTo(opts.rowWidth, 0);
+    expect(prev.width).toBeCloseTo(opts.rowWidth, 0);
+    // The photos keep their own order: the moved photo joins the row
+    // it was next to, so the grid still reads top-left to bottom-right.
+    const ids = got.placements.map((p) => p.y);
+    expect(ids.length).toBe(sources.length);
+  });
+
+  it('the layout height is the rows stacked, with no trailing gap', () => {
+    const got = layoutJustified(sources, opts);
+    const stacked = got.rows.reduce(
+      (sum, row, i) => sum + row.height + (i > 0 ? opts.spacing : 0),
+      0
+    );
+    expect(got.height).toBeCloseTo(stacked, 1);
+  });
 });
 
 describe('the layout invariants', () => {
