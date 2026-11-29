@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from indexer import upsert
+from lustre_kernel.spaces import PICTURE_SPACE, TEXT_SPACE
 from indexer.upsert import VECTOR_DIM
 from search import app as app_mod
 from search.config import Config
@@ -71,8 +72,10 @@ def explore_client(qdrant_in_memory, nas_base):
         log_level="WARNING",
         test_mode=True,
     )
+    # Both spaces: the Explore round searches the PICTURE space.
     upsert.ensure_collection(
-        qdrant_in_memory.client, qdrant_in_memory.collection, dim=VECTOR_DIM
+        qdrant_in_memory.client, qdrant_in_memory.collection,
+        dim=VECTOR_DIM, extra_spaces={PICTURE_SPACE: VECTOR_DIM},
     )
     members = [
         (CAT_ID, "cat"),
@@ -88,7 +91,7 @@ def explore_client(qdrant_in_memory, nas_base):
         points.append(
             (
                 point_id,
-                _mock_embed(caption),
+                {TEXT_SPACE: _mock_embed(caption), PICTURE_SPACE: _mock_embed(caption)},
                 {
                     "id": point_id,
                     "path": str(nas_base / filename),
