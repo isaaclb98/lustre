@@ -100,6 +100,63 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return "out of memory" in msg and ("cuda" in msg or "gpu" in msg)
 
 
+# The signatures a FATAL CUDA failure carries. A VRAM OOM is the
+# clean case; the other two are what the same exhaustion looks like
+# when it lands inside a kernel launch instead of an allocation:
+# the allocator's cached blocks are already invalid, so the launch
+# fails and the context goes STICKY — every later CUDA call in the
+# process returns the same error.
+#
+# Observed on prod 2026-11-28: the run indexed 181,456 photos and
+# then failed the next 165,083 with "CUDA error: unspecified launch
+# failure" / "Sticky error detected". That text does NOT contain
+# "out of memory", so `_is_cuda_oom` did not match, the generic
+# per-file handler swallowed it, and the run limped for 14 hours
+# producing a corpus with holes in it - the exact failure mode this
+# module's guard was written to prevent, in a different costume.
+_FATAL_CUDA_MARKERS = (
+    "unspecified launch failure",
+    "sticky error",
+    "launch failed",
+    "cuda_error_launch_failed",
+    "cuda error",
+    "cudaerror",
+)
+
+# Markers that are unambiguous on their own: the driver emits them
+# only for a CUDA context, and sometimes without the word "cuda" in
+# the same message ("Sticky error detected" arrives as its own line).
+_UNAMBIGUOUS_CUDA_MARKERS = (
+    "unspecified launch failure",
+    "sticky error",
+    "cudaerror",
+    "cuda_error_launch_failed",
+)
+
+
+def _is_fatal_cuda(exc: BaseException) -> bool:
+    """True if `exc` is a CUDA failure that poisons the context.
+
+    A VRAM OOM and a sticky launch failure are the same KIND of
+    event for the indexer: run-level, not per-file. A sticky CUDA
+    error leaves the context unusable, so every later batch fails
+    identically - continuing would spend hours producing a corpus
+    with holes in it and then report success.
+    """
+    if _is_cuda_oom(exc):
+        return True
+    # torch.cuda.AcceleratorError is what torch raises for a sticky
+    # context failure; the RuntimeError wrapper carries the same text.
+    if type(exc).__name__ == "AcceleratorError":
+        return True
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _UNAMBIGUOUS_CUDA_MARKERS):
+        return True
+    return "cuda" in msg and any(
+        marker in msg for marker in _FATAL_CUDA_MARKERS
+    )
+
+
 def _vram_free_mib() -> int | None:
     """Free VRAM in MiB, or None if it cannot be determined.
 
@@ -150,7 +207,7 @@ def _clamp_batch_size(value: int) -> int:
 
 
 def _describe_oom(exc: BaseException) -> str:
-    """Build the operator-facing description of an OOM."""
+    """Build the operator-facing description of a CUDA failure."""
     free = _vram_free_mib()
     parts = [f"{type(exc).__name__}: {exc}"]
     if free is not None:
@@ -1351,18 +1408,20 @@ def main(argv=None):
                         ])}
                     vecs = vecs_by_space[TEXT_SPACE]
                 except Exception as exc:
-                    if _is_cuda_oom(exc):
-                        # An OOM is a run-level failure, not a per-file
-                        # error. Every remaining batch would fail the
-                        # same way, so continuing would spend hours to
+                    if _is_fatal_cuda(exc):
+                        # A fatal CUDA failure is a RUN-level failure,
+                        # not a per-file error. A VRAM OOM and a sticky
+                        # launch failure both leave the context
+                        # unusable, so every remaining batch would fail
+                        # the same way: continuing would spend hours to
                         # produce a corpus with holes in it and report
                         # success. Stop, and make the reason explicit.
                         desc = _describe_oom(exc)
-                        logger.error("CUDA OOM during embed: %s", desc)
+                        logger.error("CUDA failure during embed: %s", desc)
                         _emit_progress({
                             "event": "failed",
                             "stage": "embed",
-                            "error": f"CUDA out of memory: {desc}",
+                            "error": f"CUDA failure: {desc}",
                             "indexed": total_indexed,
                             "reembedded": total_reembedded,
                             "skipped": total_skipped,

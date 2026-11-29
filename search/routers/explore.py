@@ -62,6 +62,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from qdrant_client import models
 
+from lustre_kernel.spaces import PICTURE_SPACE
 from search._result_helpers import bad_request
 from search.explore import (
     EXPLORE_ROUND_SIZE,
@@ -232,6 +233,14 @@ def build_explore_router(
             exclude_ids=exclude,
             with_payload=True,
             search_params=_hnsw_params(),
+            # Explore is a photo→photo primitive: "more photos like the
+            # ones in this album, minus the ones I disliked". It is the
+            # same question the album centroid asks, so it searches the
+            # same space — the PICTURE space (DINOv3). The server
+            # computes mean(positives) - mean(negatives) from the
+            # named space's vectors, so this is the only thing that
+            # decides which space the round is drawn from.
+            using=PICTURE_SPACE,
         )
 
     def _hnsw_params() -> Any:

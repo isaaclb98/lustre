@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from lustre_kernel.spaces import PICTURE_SPACE
 from search.explore import EXPLORE_ROUND_SIZE
 from search.routers.explore import HNSW_EF, build_explore_router
 
@@ -53,6 +54,7 @@ class _FakeQdrant:
         exclude_ids: list[str] | None = None,
         with_payload: bool = True,
         search_params: Any | None = None,
+        using: str | None = None,
     ) -> list[_FakeHit]:
         self.recommend_calls.append(
             {
@@ -62,6 +64,7 @@ class _FakeQdrant:
                 "exclude_ids": list(exclude_ids or []),
                 "with_payload": with_payload,
                 "search_params": search_params,
+                "using": using,
             }
         )
         excluded = set(exclude_ids or [])
@@ -402,3 +405,25 @@ def test_a_paged_result_keeps_its_round_score():
     assert [r["score"] for r in first["results"]] == [0.9, 0.89]
     assert [r["score"] for r in second["results"]] == [0.88, 0.87]
     assert all(r["score"] > 0 for r in second["results"])
+
+
+def test_explore_round_searches_the_picture_space() -> None:
+    """The round is a photo->photo query, so it must search DINOv3.
+
+    Explore asks "more photos like this album's, minus the ones I
+    down-voted" - the same question the album centroid asks. The
+    server computes mean(positives) - mean(negatives) from the
+    vectors of the named space, so the space is chosen by the
+    `using` argument and nothing else.
+    """
+    index_db = _FakeIndexDB({1: ["a", "b", "c"]})
+    # The round EXCLUDES the album's own members, so the pool needs
+    # photos that are not in it.
+    qdrant = _FakeQdrant(pool=["a", "b", "c", "x", "y", "z"])
+    client = _client(_make_router(index_db, qdrant))
+
+    resp = client.get("/api/explore/album%3A1/round")
+
+    assert resp.status_code == 200
+    assert qdrant.recommend_calls, "the round never reached Qdrant"
+    assert qdrant.recommend_calls[0]["using"] == PICTURE_SPACE
