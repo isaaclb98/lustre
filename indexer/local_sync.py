@@ -206,16 +206,56 @@ def _clamp_batch_size(value: int) -> int:
     return max(1, min(int(value), MAX_EMBED_BATCH_SIZE))
 
 
+def _is_vram_exhaustion(exc: BaseException) -> bool:
+    """Is this CUDA failure an actual out-of-memory?
+
+    The fatal-CUDA branch catches BOTH kinds: a genuine VRAM
+    exhaustion and a sticky launch failure, where the driver itself
+    has stopped answering. They need opposite responses — one is
+    fixed by a smaller batch, the other by a power cycle of the
+    card — so the operator-facing message must not tell the
+    operator to lower the batch when the batch was never the
+    problem.
+    """
+    text = str(exc).lower()
+    if "out of memory" in text:
+        return True
+    if "cudaerror_memoryallocation" in text:
+        return True
+    return type(exc).__name__ == "OutOfMemoryError"
+
+
 def _describe_oom(exc: BaseException) -> str:
-    """Build the operator-facing description of a CUDA failure."""
+    """Build the operator-facing description of a CUDA failure.
+
+    The advice differs by cause. A VRAM exhaustion is fixed by a
+    smaller batch. A sticky launch failure is NOT: the card's driver
+    has stopped responding, and no batch size will help — the card
+    needs a power cycle (the `gpu-fall-off-recovery` skill has the
+    procedure).
+
+    On 2026-12-05 this message said "the batch does not fit in VRAM —
+    lower INDEXER_BATCH_SIZE" for a sticky launch failure at a batch
+    of 4, which had 4.2 GB of headroom. The operator duly lowered
+    the batch and the card fell off again: the batch was never the
+    cause.
+    """
     free = _vram_free_mib()
     parts = [f"{type(exc).__name__}: {exc}"]
     if free is not None:
         parts.append(f"free VRAM now: {free} MiB")
-    parts.append(
-        "the batch does not fit in VRAM — lower INDEXER_BATCH_SIZE "
-        "(and EMBED_BATCH_SIZE) or free VRAM, then re-run"
-    )
+    if _is_vram_exhaustion(exc):
+        parts.append(
+            "the batch does not fit in VRAM — lower INDEXER_BATCH_SIZE "
+            "(and EMBED_BATCH_SIZE) or free VRAM, then re-run"
+        )
+    else:
+        parts.append(
+            "the GPU's driver stopped responding (a sticky launch failure, "
+            "not an out-of-memory) — lowering the batch will NOT help; the "
+            "card needs a power cycle, and the run must be restarted from "
+            "where it stopped"
+        )
     return " | ".join(parts)
 
 

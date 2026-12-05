@@ -17,7 +17,12 @@ from __future__ import annotations
 
 import pytest
 
-from indexer.local_sync import _is_cuda_oom, _is_fatal_cuda
+from indexer.local_sync import (
+    _describe_oom,
+    _is_cuda_oom,
+    _is_fatal_cuda,
+    _is_vram_exhaustion,
+)
 
 
 class _AcceleratorError(Exception):
@@ -76,3 +81,42 @@ def test_ordinary_errors_are_not_fatal() -> None:
 )
 def test_fatal_markers_are_recognised(text: str) -> None:
     assert _is_fatal_cuda(RuntimeError(text)) is True
+
+
+def test_a_sticky_launch_failure_is_not_a_vram_exhaustion() -> None:
+    """The two failures need OPPOSITE responses.
+
+    A VRAM exhaustion is fixed by a smaller batch. A sticky launch
+    failure is not: the card's driver has stopped answering and no
+    batch size will help.
+    """
+    exc = RuntimeError("CUDA error: unspecified launch failure")
+    assert _is_vram_exhaustion(exc) is False
+
+
+def test_a_real_oom_is_a_vram_exhaustion() -> None:
+    exc = RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+    assert _is_vram_exhaustion(exc) is True
+
+
+def test_the_sticky_failure_message_does_not_say_lower_the_batch() -> None:
+    """The message that sent the operator down the wrong path.
+
+    On 2026-12-05 the sticky launch failure was described as "the
+    batch does not fit in VRAM - lower INDEXER_BATCH_SIZE". The batch
+    was 4 with 4.2 GB of headroom. The operator lowered the batch and
+    the card fell off again.
+    """
+    exc = RuntimeError(
+        "AcceleratorError: CUDA error: unspecified launch failure\n"
+        "Sticky error detected"
+    )
+    desc = _describe_oom(exc)
+    assert "lower INDEXER_BATCH_SIZE" not in desc
+    assert "power cycle" in desc
+
+
+def test_a_real_oom_still_says_lower_the_batch() -> None:
+    exc = RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+    desc = _describe_oom(exc)
+    assert "lower INDEXER_BATCH_SIZE" in desc
