@@ -484,7 +484,24 @@ def _vips_to_pil(img: Any) -> Image.Image:
     if img.hasalpha():
         img = img.flatten(background=[255, 255, 255])
     if img.bands != 3:
-        img = img.extract_band(0, n=3)
+        # `extract_band(0, n=3)` only works when the image HAS 3 bands
+        # to extract from. On a 1-band (grayscale) image it raises
+        # "bad extract band", which aborted the photo entirely: the
+        # point was never upserted, so a grayscale photo silently went
+        # missing from the collection. Measured on the oracle's corpus
+        # (Open Images): 4 of the first 400 photos are 1-band, so ~1%
+        # of the corpus — ~2,520 of 252,029 photos — would have been
+        # dropped.
+        #
+        # Duplicating the single band into 3 is the correct conversion
+        # for grayscale: the R, G and B channels carry the same values.
+        # A 4-band image (RGBA) has already had its alpha flattened
+        # above, so it is 3 bands by this point.
+        img = (
+            img.bandjoin([img, img])
+            if img.bands == 1
+            else img.extract_band(0, n=3)
+        )
     return Image.frombuffer(
         "RGB", (img.width, img.height), img.write_to_memory()
     )
