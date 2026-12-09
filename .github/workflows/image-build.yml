@@ -109,7 +109,18 @@ jobs:
         # arch resolves to the matching per-arch manifest.
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    # A COLD build (GHA cache miss — the cache is scoped per-arch and
+    # expires) takes far longer than a warm one: the 2026-12-05 build
+    # was 4.2 min on arm64 with a warm cache, while the cold build of
+    # 2026-12-09 hit the old 30-minute cap on the arm64 leg and was
+    # killed mid-push. GitHub reports an overrun as "cancelled", not
+    # "failure", so the run looked like an external cancellation and
+    # `create-index` was skipped — `:latest` kept pointing at the
+    # previous legs and the new code never reached the oracle.
+    #
+    # 90 minutes is the real worst case for a cold build of both legs
+    # (the frontend npm install + the pip install + the image layers).
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
