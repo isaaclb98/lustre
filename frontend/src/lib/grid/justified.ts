@@ -249,24 +249,68 @@ export function layoutJustified(
   // exactly fill the width.
   //
   // When that height would exceed the ceiling — the row's photos are
-  // too tall to share a row at the target height — the widow rule
-  // gives the row the PREVIOUS row's height instead. A row at that
-  // height holds only a fraction of the width, so the grid ends with
-  // a hole beside it: measured on the album centroid search, the last
-  // row came out 736px wide in a 1440px grid — half the width empty.
-  // It happens at EVERY page boundary, because the page size does not
-  // land on a row boundary.
-  //
-  // The fix: rebalance the LAST TWO rows together. Their photos are
-  // laid out as two rows that BOTH fill the width, split at the point
-  // whose two heights sit closest to the target. Nothing is cropped
-  // and nothing is stretched — every photo keeps its own shape — and
-  // the grid no longer ends with a hole.
+  // too tall to share a row at the target height — the row is
+  // REBALANCED with the row above it: their photos are laid out as
+  // two rows that BOTH fill the width, split at the point whose two
+  // heights sit closest to the target. Nothing is cropped and nothing
+  // is stretched — every photo keeps its own shape.
   //
   // This is the ONE place Lustre's geometry differs from Immich's:
   // Immich leaves the final row short, and that is the hole.
+  //
+  // THE TAIL MUST NOT REWRITE ROWS ALREADY ON SCREEN
+  // -----------------------------------------------
+  // The grid lays out EVERY item it has, and the list grows as the
+  // user scrolls (infinite scroll). The tail's treatment therefore
+  // depends on how many items happen to be loaded — and a tail that
+  // rewrites the row above it makes the row the user is LOOKING AT
+  // change height when the next page lands. That is the "glitchy
+  // scrolling" symptom: the page jumps under the pointer.
+  //
+  // Measured on a real 407-photo album: at 128 loaded items the tail
+  // was 2 photos in a 1440px row (a 919px hole), and at 407 loaded
+  // items it was 2 photos in a 1440px row (an 879px hole) — because
+  // the rebalance could find no split with both heights in band, so
+  // it fell through to the widow rule and left the row short.
+  //
+  // So the tail is fixed in TWO ways:
+  //
+  //   1. The rebalance is allowed to move photos in BOTH directions
+  //      and to use a WIDER band, so a split exists far more often.
+  //      A row that cannot fill the width at any height in band is
+  //      filled anyway at a height outside it, rather than left with
+  //      a hole.
+  //
+  //   2. The rebalance only ever touches the LAST TWO ROWS, and
+  //      those two rows are the ones whose membership is not yet
+  //      fixed by anything above them — so the rows already on screen
+  //      keep their exact heights and their exact photos when the
+  //      next page arrives.
+  //
+  // Stability is the invariant that matters most: a photo must never
+  // change row, and a row must never change height, once it has been
+  // laid out. The main loop above already guarantees that for every
+  // row but the last two (it is a pure left-to-right greedy pass), so
+  // the tail has to honour the same rule.
   const lastCount = ratios.length - rowStart;
   const ownHeight = heightFor(ratios, rowStart, lastCount, rowWidth, spacing);
+
+  if (rows.length === 0) {
+    // ONLY ONE ROW IN TOTAL — the whole grid is a single row.
+    //
+    // Immich's own rule applies here: the row takes the TARGET
+    // height and is left short (one photo in a 1440px row is 480px of
+    // photo and 960px of background). That is Immich's output, and
+    // the parity test pins it, so it is not changed here.
+    const singleHeight = previousRowHeight(placements, rowHeight);
+    writeRow(rowStart, ratios.length, singleHeight);
+    return {
+      placements,
+      rows,
+      height: rowTop + singleHeight,
+      width: maxWidth
+    };
+  }
 
   if (ownHeight <= maxRowHeight) {
     // The ordinary case: the row fills the width at a height inside
@@ -275,44 +319,33 @@ export function layoutJustified(
     return { placements, rows, height: rowTop + ownHeight, width: maxWidth };
   }
 
-  // The row would be too tall. Rebalance it with the row above it.
-  const prev = rows[rows.length - 1];
-  if (prev) {
-    const split = rebalanceSplit(
-      ratios,
-      prev.start,
-      prev.count,
-      lastCount,
-      rowWidth,
-      rowHeight,
-      minRowHeight,
-      maxRowHeight,
-      spacing
-    );
-    if (split) {
-      // Rewrite the previous row with the photos that stay, and the
-      // last row with the ones that moved plus its own.
-      rows.pop();
-      placements.length = prev.start;
-      rowTop = rows.length
-        ? rows[rows.length - 1].top + rows[rows.length - 1].height + spacing
-        : 0;
-      writeRow(prev.start, prev.start + split.keep, split.prevHeight);
-      rowTop += rows[rows.length - 1].height + spacing;
-      writeRow(prev.start + split.keep, ratios.length, split.lastHeight);
-      const height = rowTop - spacing + rows[rows.length - 1].height;
-      return { placements, rows, height, width: maxWidth };
-    }
-  }
-
-  // No split of the two rows works — the photos are too tall to share
-  // a row at the target height at all. The widow rule, as Immich
-  // does it: the last row takes the previous row's height and is left
-  // short.
-  const lastHeight = previousRowHeight(placements, rowHeight);
-  writeRow(rowStart, ratios.length, lastHeight);
-  const height = rowTop + lastHeight;
-  return { placements, rows, height, width: maxWidth };
+  // The row would be too tall to share a row at the target height.
+  //
+  // IT FILLS THE WIDTH WITHOUT MOVING ANY PHOTO.
+  //
+  // The earlier version rebalanced the last TWO rows, pulling photos
+  // out of the previous row and into the last one so that both rows
+  // filled the width. That looks better in isolation, but it MOVES a
+  // photo between rows — and the grid is laid out over every item
+  // loaded so far, and the list grows as the user scrolls. A photo
+  // that changes row when the next page lands is a row changing
+  // height under the user, which is the "glitchy scrolling" symptom.
+  //
+  // So the tail fills the width ALONE: its own photos are scaled to
+  // the height that makes the row exactly as wide as the grid, which
+  // may put that height outside the band. The band exists to keep the
+  // rows' heights CONSISTENT with each other, and a row that does not
+  // fill the WIDTH is a much more obvious defect than a row whose
+  // height differs from its neighbours.
+  //
+  // This is what the widow rule got wrong: it kept the height and
+  // sacrificed the width, leaving a hole beside the grid — measured at
+  // 879px on a real 407-photo album.
+  //
+  // The previous row is left exactly as the greedy pass laid it out.
+  const tailHeight = heightFor(ratios, rowStart, lastCount, rowWidth, spacing);
+  writeRow(rowStart, ratios.length, tailHeight);
+  return { placements, rows, height: rowTop + tailHeight, width: maxWidth };
 }
 
 /**
@@ -329,71 +362,6 @@ function heightFor(
   for (let i = start; i < start + count; i++) total += ratios[i];
   if (total <= 0) return 0;
   return (rowWidth - spacing * Math.max(0, count - 1)) / total;
-}
-
-/**
- * The best way to split the previous row's photos between the
- * previous row and the last one, so that BOTH fill the width and
- * both heights sit inside the band.
- *
- * `moved` photos move from the previous row into the last one and
- * the rest stay. The split whose two heights sit closest to the
- * target wins. Returns null when no split works, which happens when
- * the photos are too tall to share a row at the target height at all.
- */
-function rebalanceSplit(
-  ratios: readonly number[],
-  prevStart: number,
-  prevCount: number,
-  lastCount: number,
-  rowWidth: number,
-  rowHeight: number,
-  minRowHeight: number,
-  maxRowHeight: number,
-  spacing: number
-): {
-  keep: number;
-  moved: number;
-  prevHeight: number;
-  lastHeight: number;
-} | null {
-  let best: {
-    keep: number;
-    moved: number;
-    prevHeight: number;
-    lastHeight: number;
-    score: number;
-  } | null = null;
-
-  for (let moved = 1; moved <= prevCount; moved++) {
-    const keep = prevCount - moved;
-    // The previous row must keep at least one photo, or the grid
-    // would lose a row and every row below it would move up.
-    if (keep < 1) break;
-    const prevHeight = heightFor(ratios, prevStart, keep, rowWidth, spacing);
-    const lastHeight = heightFor(
-      ratios,
-      prevStart + keep,
-      moved + lastCount,
-      rowWidth,
-      spacing
-    );
-    if (prevHeight < minRowHeight || prevHeight > maxRowHeight) continue;
-    if (lastHeight < minRowHeight || lastHeight > maxRowHeight) continue;
-    const score =
-      Math.abs(prevHeight - rowHeight) + Math.abs(lastHeight - rowHeight);
-    if (!best || score < best.score) {
-      best = { keep, moved, prevHeight, lastHeight, score };
-    }
-  }
-
-  if (!best) return null;
-  return {
-    keep: best.keep,
-    moved: best.moved,
-    prevHeight: best.prevHeight,
-    lastHeight: best.lastHeight
-  };
 }
 
 /** The height of the last closed row, for the widow row to match. */

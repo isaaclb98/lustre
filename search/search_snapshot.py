@@ -94,6 +94,13 @@ class SearchSnapshot:
 
     ids: list[str] = field(default_factory=list)
     scores: list[float] = field(default_factory=list)
+    # Ids a FILTER rejected (the centroid route's near-duplicate
+    # exclusion). They are not part of the ranking, but they must be
+    # excluded from later band fetches: the band filter is
+    # server-side and does not know about them, so without this the
+    # next band re-ranks the same rejected photos, drops them again,
+    # and the growth loop never advances.
+    rejected: list[str] = field(default_factory=list)
     # True once a band fetch came back short, i.e. Qdrant has no more
     # candidates for this query. Until then the snapshot can grow.
     exhausted: bool = False
@@ -130,7 +137,13 @@ class SearchSnapshot:
         with self._flag_lock:
             self.prefetch_inflight = False
 
-    def extend(self, hits: list[SearchHit], band_size: int) -> None:
+    def extend(
+        self,
+        hits: list[SearchHit],
+        band_size: int,
+        *,
+        exhausted: bool | None = None,
+    ) -> None:
         """Append a band of hits, dropping any id already frozen.
 
         The exclusion filter should already have removed them
@@ -138,6 +151,15 @@ class SearchSnapshot:
         defence so a duplicate can never enter the snapshot even if
         the filter is dropped (as it silently is if the wrong REST
         field name is used — that cost an hour of debugging).
+
+        `exhausted` OVERRIDES the exhaustion test. The default test
+        is "fewer hits than the band size means Qdrant ran out of
+        candidates", which is right for a plain search — the band
+        comes back one-for-one. It is WRONG for a path that FILTERS
+        the band before freezing it (the centroid route's near-
+        duplicate exclusion): there, a short band means the filter
+        dropped candidates, not that Qdrant ran dry. Such a caller
+        passes the exhaustion it actually observed.
         """
         known = set(self.ids)
         added = 0
@@ -149,8 +171,11 @@ class SearchSnapshot:
             self.ids.append(hid)
             self.scores.append(float(hit.score))
             added += 1
-        # A short band means Qdrant ran out of candidates.
-        if added < band_size:
+        if exhausted is None:
+            # A short band means Qdrant ran out of candidates.
+            if added < band_size:
+                self.exhausted = True
+        elif exhausted:
             self.exhausted = True
 
     def page(self, offset: int, limit: int) -> list[tuple[str, float]]:

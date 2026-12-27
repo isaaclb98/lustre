@@ -461,8 +461,12 @@ async def test_favorite_flags_are_not_frozen_in_the_snapshot():
     snap = SearchSnapshot()
     assert not hasattr(snap, "payloads")
     assert not hasattr(snap, "favorite_ids")
+    # `rejected` holds IDS (the near-duplicates the centroid route's
+    # filter dropped) — ids, like `ids` and `scores`, not a payload or
+    # a flag. It must stay id-only: a payload field here would freeze
+    # the flags, which is exactly what this test guards against.
     assert set(type(snap).__dataclass_fields__) == {
-        "ids", "scores", "exhausted", "created_at", "lock",
+        "ids", "scores", "rejected", "exhausted", "created_at", "lock",
         "prefetch_inflight", "_flag_lock",
     }
 

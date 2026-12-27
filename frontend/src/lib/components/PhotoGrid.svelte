@@ -38,6 +38,11 @@
   import { columnsForWidth, wallColumnsForWidth } from '$lib/grid/geometry';
   import { isClamped, layoutMasonry } from '$lib/grid/masonry';
   import { layoutJustified } from '$lib/grid/justified';
+  import {
+    PRE_FETCH_AHEAD,
+    remainingBelowFold,
+    shouldPrefetch
+  } from './grid-prefetch';
   import { skeletonJustified, skeletonMasonry } from '$lib/grid/skeleton';
 
   // Use the generated SearchResult shape so `url`, `width`,
@@ -681,8 +686,7 @@
   //
   // The AbortSignal lets the caller cancel an in-flight pre-fetch
   // if the user scrolls back fast — a stale page-2 landing on
-  // top of items that have since grown would be jarring.
-  const PRE_FETCH_AHEAD = 2; // viewports
+  // top of items that have since grown would be jarring. // viewports
   let sentinel: HTMLDivElement | undefined = $state();
   let observer: IntersectionObserver | null = null;
   let preFetchController: AbortController | null = null;
@@ -710,9 +714,52 @@
   // close enough to the end to warrant fetching the next page.
   // Skipped while already loading (avoids piling up fetches) and
   // skipped when there's no more data.
+  //
+  // THE SCROLL IS A DEPENDENCY FOR THE SELF-LAID-OUT LAYOUTS
+  // ------------------------------------------------------
+  // The uniform grid's trigger re-runs on every scroll for free: the
+  // virtualizer tracks the scroll, so `virtualItems` changes and the
+  // effect re-runs.
+  //
+  // The self-laid-out layouts have no virtualizer, and their trigger
+  // reads the scroll position IMPERATIVELY (getBoundingClientRect).
+  // An $effect only re-runs when its REACTIVE dependencies change —
+  // and an imperative measurement is not one of them. So the trigger
+  // fired once, when the layout changed, and never again: the album
+  // page loaded 16, 32 and 48 photos and stopped, with the rest
+  // never fetched. That is the "it gets stuck at the bottom of a
+  // page" symptom.
+  //
+  // So a scroll tick bumps a counter, and the counter is a dependency
+  // of the effect. The visible-band effect above already listens for
+  // scroll; this adds the trigger to the same signal.
+  let scrollTick = $state(0);
+  $effect(() => {
+    if (typeof window === 'undefined') return; // SSR
+    if (!masonry && !justified) return;
+    // The tick is bumped DIRECTLY in the handler, not inside a
+    // requestAnimationFrame. Svelte batches the state write, so the
+    // trigger effect re-runs once per flush however many scroll
+    // events arrived — and the handler is already on the browser's
+    // own scroll cadence. The rAF wrapper was a throttle that cost
+    // the trigger a whole frame of latency, and it meant the trigger
+    // did not run at all in a page where rAF is not scheduled (a
+    // background tab, or a headless browser with no compositor).
+    const onScroll = () => {
+      scrollTick++;
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+    };
+  });
+
   $effect(() => {
     if (!hasMore || loading || !onLoadMore) return;
     if (typeof window === 'undefined') return; // SSR
+    // The scroll tick is a dependency of this effect, so the trigger
+    // re-evaluates as the user scrolls.
+    void scrollTick;
     if (masonry || justified) {
       // The self-laid-out layouts have no rows to count: the question
       // is how much of the laid-out grid is still below the fold.
@@ -737,8 +784,12 @@
       // at the bottom of a page: 3282px of gap reported against
       // 5976px of actual gap — thirteen viewports of content left
       // while the grid thought there were two.
-      const remaining = rect.top + layout.height - window.innerHeight;
-      if (remaining < PRE_FETCH_AHEAD * window.innerHeight) {
+      const remaining = remainingBelowFold(
+        rect.top,
+        layout.height,
+        window.innerHeight
+      );
+      if (shouldPrefetch(remaining, window.innerHeight)) {
         preFetchController?.abort();
         preFetchController = new AbortController();
         onLoadMore?.(preFetchController.signal);

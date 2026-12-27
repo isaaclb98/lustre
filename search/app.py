@@ -1077,6 +1077,15 @@ def create_app(
         centroid_store=_centroid_store,
         dynamic_centroids=_dynamic_centroids,
         diversity_cache=diversity_cache,
+        # The same frozen-ranking cache the plain search path uses.
+        # Without it the centroid route pages by passing `offset`
+        # straight to Qdrant, which is unsound on HNSW AND unbounded
+        # in cost: the graph breadth scales with the offset, so a deep
+        # page becomes an exhaustive traversal that exceeds the 60s
+        # query timeout. Measured on prod (2.9M points): offset 512
+        # -> 2.1s, offset 896 -> the search timed out and the worker
+        # was killed and restarted.
+        snapshot_cache=snapshot_cache,
     ))
     app.include_router(build_system_router(
         qdrant=qdrant,
