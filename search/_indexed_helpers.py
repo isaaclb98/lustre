@@ -658,6 +658,201 @@ def diversity_cache_key(
     ))
 
 
+async def materialize_centroid_page(
+    cfg: Any,
+    qdrant: Any,
+    snapshot_cache: Any,
+    *,
+    vector: list[float],
+    space: str,
+    offset: int,
+    limit: int,
+    collections: list[str],
+    allowed_ids: list[str] | None,
+    seed_ids: list[str],
+    path_filter: Any | None = None,
+) -> tuple[list[SearchHit], bool]:
+    """Return one page of a STABLE centroid ranking, plus `has_more`.
+
+    The centroid route's counterpart to `materialize_search_page`, and
+    it exists for the same reason plus one of its own.
+
+    WHY NOT JUST PASS `offset` TO QDRANT
+    ------------------------------------
+    Two independent defects, both measured on prod (2.9M points):
+
+    1. UNSOUND. Qdrant offset pagination on HNSW ranks each page at
+       depth `offset + limit`, so neighbouring pages disagree near
+       their boundary and return overlapping ids. The plain search
+       path already avoids this with a frozen ranking.
+
+    2. UNBOUNDED IN COST — and this is what made the page "get
+       stuck". The graph breadth scales with the depth, so a deep page
+       becomes an exhaustive traversal:
+
+           offset 512  ->  2.1s
+           offset 768  ->  2.2s
+           offset 896  ->  Qdrant search TIMED OUT after 60s
+
+       and the timeout killed the API worker outright (WORKER
+       TIMEOUT / SIGABRT), so the page died mid-scroll.
+
+    The frozen ranking fixes both: the ranking is computed ONCE at a
+    bounded depth, and every page is sliced out of it.
+
+    THE NEAR-DUPLICATE EXCLUSION IS KEPT
+    ------------------------------------
+    An album centroid must not echo its own members back. The plain
+    path has no such concern; this one has TWO layers:
+
+      - Layer 1: `exclude_ids` (the seed ids) is a server-side
+        `must_not HasIdCondition` — it rides along with the ranking
+        fetch, exactly as before.
+      - Layer 2: a numpy post-pass that drops candidates whose cosine
+        distance to the NEAREST seed vector is tighter than a
+        threshold calibrated from the seed set's own intra-cluster
+        distances.
+
+    Layer 2 needs the CANDIDATE vectors, so this path ranks with
+    vectors — the same reason `centroid_diversity_page` does. The
+    snapshot holds ids and scores; the vectors are used during the
+    ranking and discarded.
+
+    The ranking is fetched in BANDS (like the plain path) so page 1
+    stays cheap: the first band is shallow, and each later band is
+    fetched with `exclude_ids` = the ids already frozen, so the
+    ranking never re-ranks the same photo twice.
+
+    Returns `(hits, has_more)`.
+    """
+    from search.centroids import (
+        calibrate_near_dup_threshold,
+        filter_near_duplicates,
+    )
+    from search.search_snapshot import snapshot_key
+
+    cap = cfg.search_max_snapshot_size
+    if offset >= cap:
+        return [], False
+    target = min(offset + limit, cap)
+
+    key = snapshot_key(
+        collection=cfg.qdrant_collection,
+        vector=vector,
+        collections=collections,
+        allowed_ids=allowed_ids,
+        favorite_ids=None,
+        band_size=cfg.search_band_size,
+        path_filter=path_filter,
+    )
+    snap = await asyncio.to_thread(snapshot_cache.get_or_create, key)
+
+    def _grow_to(wanted: int) -> None:
+        """Grow the ranking until it holds `wanted` ids (or is exhausted).
+
+        Runs under the snapshot's own lock so two concurrent page
+        requests for the same query don't fetch the same band twice.
+        """
+        with snap.lock:
+            first_band = len(snap) == 0
+            while len(snap) < wanted and not snap.exhausted and len(snap) < cap:
+                band = (
+                    cfg.search_initial_band_size if first_band
+                    else cfg.search_band_size
+                )
+                first_band = False
+                band = min(band, cap - len(snap))
+                # ONE exclusion list for the whole request: the seed
+                # ids (Layer 1 — the album's own members must not
+                # come back), every id already frozen (so a band never
+                # re-ranks a photo the snapshot holds), and every id
+                # the near-duplicate filter REJECTED (so a band never
+                # re-ranks a photo that was dropped). All three are
+                # server-side `must_not HasIdCondition`s, so the
+                # exclusion costs a filter, not a fetch.
+                excluded = list(seed_ids) + list(snap.ids) + list(snap.rejected)
+                pairs, _ = qdrant.search_with_vectors(
+                    vector,
+                    band,
+                    0,  # always rank from the top of what remains
+                    collections or None,
+                    allowed_ids,
+                    excluded or None,
+                    path_filter,
+                    using=space,
+                )
+                if not pairs:
+                    # Qdrant has no more candidates for this query.
+                    snap.exhausted = True
+                    break
+                # Layer 2: drop near-duplicates of a seed photo.
+                #
+                # The threshold is calibrated from the SEED set's own
+                # intra-cluster distances, so it is a property of the
+                # album, not of the page — it is computed once per
+                # band rather than per page.
+                rejected: list[str] = []
+                if seed_ids:
+                    seed_pairs = qdrant.retrieve_batch_with_vectors(
+                        seed_ids, space,
+                    )
+                    seed_vecs = [v for _, v in seed_pairs]
+                    if seed_vecs:
+                        threshold = calibrate_near_dup_threshold(seed_vecs)
+                        keep_mask = filter_near_duplicates(
+                            [v for _, v in pairs], seed_vecs, threshold,
+                        )
+                        rejected = [
+                            str(h.id) for (h, _), keep in zip(pairs, keep_mask, strict=False)
+                            if not keep
+                        ]
+                        pairs = [
+                            p for p, keep in zip(pairs, keep_mask, strict=False)
+                            if keep
+                        ]
+                # The rejected ids are remembered so the NEXT band
+                # excludes them: the band filter is server-side and
+                # does not know about them, so without this the next
+                # band re-ranks the same rejected photos, drops them
+                # again, and the growth loop never advances.
+                snap.rejected.extend(rejected)
+                # Exhaustion is what QDRANT reported (a short band),
+                # NOT what survived the filter: a band of near-dups
+                # is not the end of the result set.
+                qdrant_exhausted = len(pairs) + len(rejected) < band
+                snap.extend(
+                    [h for h, _ in pairs],
+                    band,
+                    exhausted=qdrant_exhausted,
+                )
+
+    await asyncio.to_thread(_grow_to, target)
+
+    page_pairs = snap.page(offset, limit)
+    snapshot_len = len(snap)
+    has_more = (
+        snapshot_len > offset + limit
+        or (not snap.exhausted and snapshot_len < cap)
+    )
+    if not page_pairs:
+        return [], has_more
+
+    page_ids = [pid for pid, _ in page_pairs]
+    score_by_id = dict(page_pairs)
+    hydrated = await asyncio.to_thread(qdrant.retrieve_batch, page_ids)
+    by_id = {h.id: h for h in hydrated}
+
+    hits_out: list[SearchHit] = []
+    for pid in page_ids:
+        hit = by_id.get(pid)
+        if hit is None:
+            continue
+        hit.score = score_by_id[pid]
+        hits_out.append(hit)
+
+    return hits_out, has_more
+
+
 async def materialize_search_page(
     cfg: Any,
     qdrant: Any,

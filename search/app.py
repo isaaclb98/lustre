@@ -579,20 +579,26 @@ def reset_for_tests() -> None:
 
 
 def _purge_orphans_after_index(succeeded: bool) -> None:
-    """Run the orphan purge when an index job finishes.
+    """Run the orphan DETECTION when an index job finishes.
 
-    The purge removes user-state rows whose photos are gone from disk
-    — favourites, dislikes, album memberships. It normally runs on the
-    6-hourly periodic tick; running it here means a photo deleted
-    from the NAS loses its favourite as soon as the next index
-    completes, rather than up to six hours later.
+    The detection finds the user-state rows whose photos are gone from
+    disk — favourites, dislikes, album memberships — and records them
+    for the orphan review panel. It normally runs on the 6-hourly
+    periodic tick; running it here means the panel is current as soon
+    as the next index completes, rather than up to six hours later.
+
+    It does NOT delete. Deletion is the operator's decision, made in
+    the review panel and carried out by POST /api/admin/orphans/purge
+    with confirm=true. The indexer is exactly the process that runs
+    while the filesystem may be in flux, and it is the last place
+    where a user-data wipe belongs.
 
     Only on success: a failed or cancelled index run may have left
-    the corpus in a partial state, and purging user state against a
-    half-written collection is exactly the mistake the purge's
-    liveness rules exist to prevent.
+    the corpus in a partial state, and judging liveness against a
+    half-written collection is exactly the mistake the liveness rules
+    exist to prevent.
 
-    Never raises — a failed purge must not take down the runner.
+    Never raises — a failed detection must not take down the runner.
     """
     if not succeeded:
         return
@@ -601,12 +607,17 @@ def _purge_orphans_after_index(succeeded: bool) -> None:
     except RuntimeError:
         return
     try:
-        purged = db.purge_orphaned_user_data()
+        orphans = db.find_orphaned_user_ids()
     except Exception:
-        logger.exception("orphan purge after index failed")
+        logger.exception("orphan detection after index failed")
         return
-    if any(purged.values()):
-        logger.info("orphan purge after index: %s", purged)
+    if orphans:
+        logger.warning(
+            "orphan detection after index: %d user-state rows reference "
+            "photos gone from disk. They are NOT deleted — review them "
+            "in the orphan panel and purge them from there.",
+            len(orphans),
+        )
 
 
 # ---------------------- App factory ----------------------
@@ -1077,6 +1088,15 @@ def create_app(
         centroid_store=_centroid_store,
         dynamic_centroids=_dynamic_centroids,
         diversity_cache=diversity_cache,
+        # The same frozen-ranking cache the plain search path uses.
+        # Without it the centroid route pages by passing `offset`
+        # straight to Qdrant, which is unsound on HNSW AND unbounded
+        # in cost: the graph breadth scales with the offset, so a deep
+        # page becomes an exhaustive traversal that exceeds the 60s
+        # query timeout. Measured on prod (2.9M points): offset 512
+        # -> 2.1s, offset 896 -> the search timed out and the worker
+        # was killed and restarted.
+        snapshot_cache=snapshot_cache,
     ))
     app.include_router(build_system_router(
         qdrant=qdrant,
@@ -1955,14 +1975,19 @@ def create_app(
         The `full` parameter is accepted and ignored, so an old
         caller does not break.
         """
-        purged = await asyncio.to_thread(index_db.purge_orphaned_user_data)
-        logger.info("cache refresh: purged orphaned user data: %s", purged)
+        orphans = await asyncio.to_thread(index_db.find_orphaned_user_ids)
+        logger.info(
+            "cache refresh: detected %d orphaned user-state rows",
+            len(orphans),
+        )
         return {
             "status": "ok",
-            "purged": purged,
+            "orphaned_user_data": len(orphans),
             "note": (
                 "no cache to refresh — the corpus lives in Qdrant; this "
-                "ran the orphan purge against Qdrant's liveness"
+                "DETECTED the user-state rows whose photos are gone from "
+                "disk. Nothing was deleted: purge them from the orphan "
+                "review panel, which is the confirmed path"
             ),
         }
 

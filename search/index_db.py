@@ -106,6 +106,9 @@ class IndexDB:
         # no derived cache to build at startup, and the corpus in
         # Qdrant is always current.
         self._last_refresh = time.time()
+        # The user-state ids the last periodic DETECTION found
+        # orphaned. Detection only — nothing is deleted from here.
+        self._last_detected_orphans: list[str] = []
         # The corpus's point ids, cached per collection filter. A
         # full Qdrant id scroll is ~25s on the 2.2M corpus, so the
         # scroll is done once and the result reused; only the
@@ -622,6 +625,7 @@ class IndexDB:
         except OSError:
             return False
 
+
     def find_orphaned_user_ids(self) -> list[str]:
         """The user-state ids whose photo is gone from DISK.
 
@@ -735,6 +739,68 @@ class IndexDB:
             if not self._file_still_exists(path):
                 disk_gone.add(pid)
 
+        # THE COLLECTION CROSS-CHECK.
+        #
+        # A root whose recorded photos are ALL gone from disk is only
+        # believable if the COLLECTION agrees that the corpus under
+        # that root is also gone. Qdrant holds the points the indexer
+        # wrote from real files, so "Qdrant still has points under
+        # this root" means the photos exist and the DISK is the thing
+        # that cannot see them.
+        #
+        # That is exactly the failure that ate the user's curation:
+        # the host rebooted, Docker started the container before the
+        # NFS mount landed, and the bind resolved to a local ext4
+        # directory. Every photo under the root looked deleted at
+        # once, and the purge removed 517 album memberships, all the
+        # favourites and all the dislikes in one transaction.
+        #
+        # The cross-check is per-root and exact: it asks the
+        # collection how many points it holds under this root. A
+        # non-zero answer means the corpus is still there and the
+        # filesystem view is broken, so the rows under that root are
+        # kept.
+        #
+        # A genuinely emptied root — the user deleted every photo
+        # under it and the indexer pruned the points — reports zero
+        # from the collection, and the purge proceeds as before.
+        for root in self._roots_with_candidates(recorded_paths, candidate_ids):
+            gone_under_root = [
+                pid
+                for pid in candidate_ids
+                if pid in disk_gone
+                and (recorded_paths.get(pid) or "").startswith(root)
+            ]
+            if not gone_under_root:
+                continue
+            alive_under_root = [
+                pid
+                for pid in candidate_ids
+                if pid not in disk_gone
+                and (recorded_paths.get(pid) or "").startswith(root)
+            ]
+            if alive_under_root:
+                # Some photos under this root ARE visible: the mount
+                # works, so the missing ones really are deleted.
+                continue
+            in_collection = self._collection_count_for_root(root)
+            if in_collection > 0:
+                logger.error(
+                    "purge: root %r looks deleted on disk (all %d "
+                    "recorded photos under it are missing) but the "
+                    "collection still holds %d points for it. The disk "
+                    "cannot see the corpus — a broken mount, not "
+                    "deleted photos. Keeping the user-state rows "
+                    "under this root.",
+                    root,
+                    len(gone_under_root),
+                    in_collection,
+                )
+                disk_gone.difference_update(gone_under_root)
+
+        # The orphan set is assembled AFTER the cross-check, so the
+        # roots the cross-check vouched for are not in it.
+        #
         # The Qdrant fallback only applies to the rows with no
         # recorded path. It needs a non-empty collection to be
         # meaningful: a collection reporting ZERO points is far more
@@ -765,6 +831,47 @@ class IndexDB:
 
         # SQLite binds parameters from a sequence, not a set.
         return sorted(orphan_set)
+
+    def _roots_with_candidates(
+        self,
+        recorded_paths: dict[str, str],
+        candidate_ids: set[str],
+    ) -> list[str]:
+        """The photo roots that have at least one candidate under them."""
+        roots: list[str] = []
+        for pid in candidate_ids:
+            path = recorded_paths.get(pid)
+            if not path:
+                continue
+            root = self._root_for(Path(path))
+            if root is not None and root not in roots:
+                roots.append(root)
+        return roots
+
+    def _collection_count_for_root(self, root: str) -> int:
+        """How many points the collection holds for a photo root.
+
+        Zero means "unknown" as much as "none": a failed count must
+        not be read as evidence that the corpus is gone, because that
+        would let the purge proceed on a broken filesystem view. The
+        caller treats a non-zero answer as the only thing that proves
+        the disk is lying, so a failure (0) leaves the purge's own
+        decision untouched.
+        """
+        counter = getattr(self.qdrant_client, "count_filtered", None)
+        if counter is None:
+            return 0
+        try:
+            from search.path_filter import build_root_filter
+
+            return int(counter(build_root_filter(root)))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "purge: could not count the collection's points under %r: %s",
+                root,
+                e,
+            )
+            return 0
 
     def count_orphaned_user_data(self) -> dict[str, int]:
         """How many user-state rows a purge would remove.
@@ -2009,24 +2116,49 @@ class IndexDB:
         }
 
     def maybe_refresh(self) -> bool:
-        """Run the periodic maintenance if the interval has elapsed.
+        """Run the periodic DETECTION if the interval has elapsed.
 
-        The maintenance is the orphan purge: user-state rows whose
-        photo the collection no longer holds are dropped. There is no
-        derived cache to rebuild — the corpus lives in Qdrant and is
-        always current there.
+        The periodic work is the orphan DETECTION: it finds the
+        user-state rows whose photo is gone from disk and records
+        them, so the review panel can show the operator what is
+        orphaned. It does NOT delete anything.
 
-        This is the single entry point for the periodic work, so the
-        timestamp the status endpoint reports is the timestamp of the
-        last real run rather than a separate bookkeeping value.
+        Deletion is the operator's decision, made in the orphan
+        review panel and carried out by POST /api/admin/orphans/purge
+        with confirm=true. An automatic delete of the user's own
+        curation is not a maintenance task: photos are deleted from
+        the NAS one at a time, but a purge that suddenly claims every
+        photo under a root is gone is describing a filesystem it
+        cannot read, and acting on that silently destroys the user's
+        favourites, dislikes and album memberships.
 
-        Returns True when the purge ran, False when it was not due.
+        There is no derived cache to rebuild — the corpus lives in
+        Qdrant and is always current there.
+
+        Returns True when the detection ran, False when it was not due.
         """
         if time.time() - self._last_refresh <= self.refresh_interval_seconds:
             return False
-        self.purge_orphaned_user_data()
+        orphans = self.find_orphaned_user_ids()
+        self._last_detected_orphans = orphans
+        if orphans:
+            logger.warning(
+                "orphan detection: %d user-state rows reference photos "
+                "that are gone from disk. They are NOT deleted — review "
+                "them in the orphan panel and purge them from there.",
+                len(orphans),
+            )
         self._last_refresh = time.time()
         return True
+
+    def last_detected_orphans(self) -> list[str]:
+        """The user-state ids the last periodic DETECTION found orphaned.
+
+        Populated by the periodic tick. The review panel reads the
+        COUNT from `count_orphaned_user_data` (computed live); this
+        is the list the last detection run produced.
+        """
+        return list(self._last_detected_orphans)
 
     def try_acquire_refresh_lock(self, *, blocking: bool = False) -> bool:
         """Try to acquire the refresh lock.

@@ -217,4 +217,120 @@ describe('edge cases', () => {
     expect(Number.isFinite(got.placements[0].width)).toBe(true);
     expect(Number.isFinite(got.placements[0].height)).toBe(true);
   });
+
+  // -------------------------------------------------------------------------
+  // The bottom of the grid: the tail must fill the width
+  // -------------------------------------------------------------------------
+  //
+  // The album page lays the grid out over EVERY item it has loaded, and
+  // the list grows as the user scrolls. The tail's treatment therefore
+  // depends on how many items happen to be loaded — and if the tail is
+  // left short, the grid ends with a HOLE beside it.
+  //
+  // Measured on a real 407-photo album: at 128 loaded items the last
+  // row was 2 photos in a 1440px row (a 919px hole), and at 407 loaded
+  // items it was 2 photos in a 1440px row (an 879px hole). The widow
+  // rule kept the HEIGHT and sacrificed the WIDTH, and the rebalance
+  // could find no split with both heights in band, so it fell through
+  // to the hole.
+  //
+  // The band exists to keep the rows' heights consistent with each
+  // other. A row that does not fill the WIDTH is a more obvious defect
+  // than a row whose height is off, so when the two goals conflict the
+  // width wins.
+
+  describe('the tail fills the width', () => {
+    /** `n` portrait photos — the shape that triggered the hole. */
+    const portraits = (n: number, ratio = 0.75) =>
+      Array.from({ length: n }, () => ({
+        width: Math.round(1000 * ratio),
+        height: 1000
+      }));
+
+    const shortRows = (dims: { width: number; height: number }[]) => {
+      const got = layoutJustified(dims, {
+        rowWidth: 1440,
+        rowHeight: 360,
+        heightTolerance: 0.5
+      });
+      return got.rows
+        .map((row, i) => ({ i, ...row }))
+        .filter((row) => row.width < 1440 - 1);
+    };
+
+    it('fills the last row when no in-band split exists', () => {
+      // Six portrait photos: the greedy pass closes a row of five, so
+      // the tail is ONE photo on its own.
+      //
+      // Rebalancing that tail with the row above needs a split whose
+      // TWO heights are both inside the band [180, 540]. With these
+      // ratios (0.75) a row of k photos fills the width at a height
+      // of 1440 / (0.75k) = 1920/k, so:
+      //
+      //   the previous row keeps `keep` photos -> keep >= 4
+      //   the tail takes `moved + 1` photos     -> moved >= 3
+      //   but moved = 5 - keep                   -> moved <= 1
+      //
+      // Contradiction: NO split qualifies. The old code then fell
+      // through to the widow rule, which kept the height and
+      // sacrificed the width — a 1080px hole beside the grid.
+      const dims = [...portraits(5), ...portraits(1)];
+      const short = shortRows(dims);
+      expect(
+        short,
+        `a hole beside the grid: ${short
+          .map((r) => `row ${r.i} is ${r.width.toFixed(0)}px wide`)
+          .join(', ')}`
+      ).toEqual([]);
+    });
+
+    it('leaves no hole at any page boundary', () => {
+      const dims = [...portraits(20), ...portraits(13)];
+      for (const count of [16, 32, 64, 128, 256, dims.length]) {
+        const short = shortRows(dims.slice(0, count));
+        expect(
+          short,
+          `${count} loaded: ${short
+            .map((r) => `row ${r.i} is ${r.width.toFixed(0)}px wide`)
+            .join(', ')}`
+        ).toEqual([]);
+      }
+    });
+
+    it('keeps every photo in the same row as the page grows', () => {
+      // A photo must never change row as the next page arrives, or
+      // the row the user is looking at changes under them.
+      const dims = [...portraits(20), ...portraits(13)];
+      const rowOf = (count: number) => {
+        const got = layoutJustified(dims.slice(0, count), {
+          rowWidth: 1440,
+          rowHeight: 360,
+          heightTolerance: 0.5
+        });
+        const map = new Map<number, number>();
+        got.rows.forEach((row, ri) => {
+          for (let i = row.start; i < row.start + row.count; i++) {
+            map.set(i, ri);
+          }
+        });
+        return map;
+      };
+
+      for (const [a, b] of [
+        [16, 32],
+        [32, 64],
+        [64, 128],
+        [128, 256]
+      ]) {
+        const before = rowOf(a);
+        const after = rowOf(b);
+        const moved: number[] = [];
+        before.forEach((row, photo) => {
+          const now = after.get(photo);
+          if (now !== undefined && now !== row) moved.push(photo);
+        });
+        expect(moved, `photos ${moved.join(', ')} changed row`).toEqual([]);
+      }
+    });
+  });
 });

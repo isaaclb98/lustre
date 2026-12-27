@@ -94,6 +94,7 @@ from fastapi.responses import JSONResponse
 from lustre_kernel.spaces import TEXT_SPACE
 from search._indexed_helpers import (
     centroid_diversity_page,
+    materialize_centroid_page,
     resolve_filename_filter,
     results_from_hits,
 )
@@ -152,6 +153,7 @@ def build_centroids_search_router(
     centroid_store: Any,
     dynamic_centroids: Any,
     diversity_cache: Any = None,
+    snapshot_cache: Any = None,
 ) -> APIRouter:
     """Build the /api/centroids/{name}/search router.
 
@@ -164,6 +166,9 @@ def build_centroids_search_router(
       - `diversity_cache`: DiversityResultCache shared with /api/search
         (may be None — then diversity ranking still works but results
         are not cached across requests/pagination).
+      - `snapshot_cache`: SearchSnapshotCache shared with /api/search
+        (may be None — then the plain path falls back to offset
+        paging, which is unsound on HNSW; see the module docstring).
     """
     router = APIRouter()
     # Process-local cache of pre-generated Surprise Me decks for
@@ -659,12 +664,49 @@ def build_centroids_search_router(
                 effective_limit * 3, cfg.max_results_total - offset,
             )
             try:
-                if seed_ids:
+                if snapshot_cache is not None:
+                    # STABLE PAGING — the same frozen-ranking machinery
+                    # the plain search path uses.
+                    #
+                    # Passing `offset` straight to Qdrant is unsound on
+                    # HNSW (each page ranks at depth offset+limit, so
+                    # neighbouring pages overlap) AND unbounded in cost:
+                    # the graph breadth scales with the depth, so a deep
+                    # page becomes an exhaustive traversal. Measured on
+                    # prod (2.9M points): offset 512 -> 2.1s, offset 896
+                    # -> the search timed out after 60s and killed the
+                    # API worker, which is what made the page "get
+                    # stuck" at the bottom.
+                    #
+                    # The helper keeps BOTH near-duplicate layers:
+                    # Layer 1 (the seed ids) rides along as a server-side
+                    # `must_not` on the ranking fetch, and Layer 2 (the
+                    # numpy near-dup post-pass) runs over each band. It
+                    # works for a static centroid too — with no seed ids
+                    # both layers simply do not fire.
+                    hits, has_more = await materialize_centroid_page(
+                        cfg,
+                        qdrant,
+                        snapshot_cache,
+                        vector=vector,
+                        space=centroid_space,
+                        offset=offset,
+                        limit=effective_limit,
+                        collections=collections,
+                        allowed_ids=None,
+                        seed_ids=seed_ids or [],
+                        path_filter=path_filter,
+                    )
+                elif seed_ids:
                     # Need vectors for the Layer 2 post-pass, so go
                     # through `search_with_vectors` (one extra
                     # `with_vectors=True` per hit, no second
                     # round-trip). The same `exclude_ids` Layer 1
                     # filter rides along.
+                    #
+                    # The fallback for a deployment with no snapshot
+                    # cache: the paging here is unsound and unbounded,
+                    # but it is the only thing available.
                     pairs, _ = qdrant.search_with_vectors(
                         vector, limit=over_fetch_limit, offset=offset,
                         collections=collections or None,
@@ -726,9 +768,10 @@ def build_centroids_search_router(
                             or len(pairs) >= effective_limit
                         )
                 else:
-                    # Static centroid (or empty dynamic): no
-                    # near-dup exclusion. Original single-shot
-                    # search path.
+                    # No snapshot cache (a test double, or a deployment
+                    # that did not wire one): fall back to the single-shot
+                    # search. Unsound paging, but it is the only thing
+                    # available.
                     hits, has_more = qdrant.search(
                         vector, limit=effective_limit, offset=offset,
                         collections=collections or None,
