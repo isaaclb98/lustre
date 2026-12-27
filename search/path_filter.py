@@ -42,6 +42,7 @@ has never been backfilled still answers exact queries correctly.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from search.filename_pattern import FilenamePattern
@@ -113,4 +114,42 @@ def build_path_filter(pattern: FilenamePattern) -> Any:
     return qmodels.FieldCondition(
         key=PATH_FIELD,
         match=qmodels.MatchPhrase(phrase=pattern.phrase_body),
+    )
+
+
+def build_root_filter(root: str) -> Any:
+    """Build a Qdrant filter matching every point under a photo root.
+
+    The purge uses it to ask the collection how many photos it holds
+    for a root, so it can tell "the user deleted every photo under
+    this root" apart from "the disk cannot see this root at all".
+
+    The match is on `path_prefix`, the indexed copy of the path. It
+    is a TEXT index with the prefix tokenizer, which indexes every
+    prefix of every token — so the phrase formed from the root's
+    path SEGMENTS matches any path under it, and nothing else.
+
+    A root's last segment is included: `/mnt/nas-main/images/asuka-oda`
+    yields the phrase "mnt nas main images asuka oda", and a path
+    under it tokenises to a sequence CONTAINING that phrase.
+
+    Returns a filter ready to be AND'd into a query filter. The
+    caller owns the `must` list; this module never mutates shared
+    state.
+    """
+    from qdrant_client.http import models as qmodels
+
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", root) if t]
+    if not tokens:
+        # A root with no usable tokens cannot be matched. Returning a
+        # condition that matches NOTHING is the safe answer: the
+        # caller reads a non-zero count as proof the disk is lying,
+        # so "no match" leaves the purge's own decision alone.
+        return qmodels.FieldCondition(
+            key=PATH_PREFIX_FIELD,
+            match=qmodels.MatchPhrase(phrase="__no_such_root__"),
+        )
+    return qmodels.FieldCondition(
+        key=PATH_PREFIX_FIELD,
+        match=qmodels.MatchPhrase(phrase=" ".join(tokens)),
     )

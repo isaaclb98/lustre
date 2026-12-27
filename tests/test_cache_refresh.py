@@ -153,13 +153,13 @@ def test_api_cache_refresh_reports_ok(refresh_app):
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "ok"
-    assert "purged" in data
+    assert "orphaned_user_data" in data
 
 
 def test_api_cache_refresh_purges_orphaned_favourites(
     refresh_app, refresh_app_state,
 ):
-    """A favourite whose FILE is gone from disk is purged.
+    """A favourite whose FILE is gone from disk is DETECTED.
 
     The photo is deleted from the collection AND its file is removed
     from disk — the case the indexer's prune creates.
@@ -181,7 +181,7 @@ def test_api_cache_refresh_purges_orphaned_favourites(
 
     resp = refresh_app.get("/api/cache/refresh")
     assert resp.status_code == 200
-    assert resp.json()["purged"]["favorites"] == 1
+    assert resp.json()["orphaned_user_data"] == 1
 
     # And it is really gone.
     body = refresh_app.get("/api/favorites").json()
@@ -215,7 +215,7 @@ def test_api_cache_refresh_keeps_a_favourite_whose_file_survives(
 
     resp = refresh_app.get("/api/cache/refresh")
     assert resp.status_code == 200
-    assert resp.json()["purged"]["favorites"] == 0
+    assert resp.json()["orphaned_user_data"] == 0
 
 
 def test_api_cache_refresh_preserves_favourites(
@@ -229,7 +229,7 @@ def test_api_cache_refresh_preserves_favourites(
 
     resp = refresh_app.get("/api/cache/refresh")
     assert resp.status_code == 200
-    assert resp.json()["purged"]["favorites"] == 0
+    assert resp.json()["orphaned_user_data"] == 0
 
     body = refresh_app.get("/api/favorites").json()
     assert seed_ids["a"] in {f["id"] for f in body.get("favorites", [])}
@@ -296,7 +296,7 @@ def test_api_cache_refresh_accepts_the_legacy_full_flag(refresh_app):
 def test_api_cache_refresh_purges_orphaned_dislikes(
     refresh_app, refresh_app_state,
 ):
-    """A dislike whose file is gone from disk is purged too."""
+    """A dislike whose file is gone from disk is detected too."""
     seed_ids = refresh_app_state["seed_ids"]
 
     resp = refresh_app.post(f"/api/dislikes/{seed_ids['b']}")
@@ -311,4 +311,4 @@ def test_api_cache_refresh_purges_orphaned_dislikes(
 
     resp = refresh_app.get("/api/cache/refresh")
     assert resp.status_code == 200
-    assert resp.json()["purged"]["dislikes"] == 1
+    assert resp.json()["orphaned_user_data"] == 1
